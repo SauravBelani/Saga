@@ -18,6 +18,7 @@ public class InventoryController : ControllerBase
 
     /// <summary>
     /// Reserves stock and commits that change in the Inventory database.
+    /// A repeated reserve for the same order returns the existing reservation without taking stock again.
     /// When Inventory:SimulateFailure is true, nothing is saved and this action returns HTTP 500.
     /// </summary>
     [HttpPost("reserve")]
@@ -37,7 +38,7 @@ public class InventoryController : ControllerBase
     [HttpPost("release")]
     [ProducesResponseType(typeof(ApiMessage), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ApiMessage), StatusCodes.Status404NotFound)]
-    public async Task<IActionResult> Release(StockRequest request, CancellationToken cancellationToken)
+    public async Task<IActionResult> Release(ReleaseRequest request, CancellationToken cancellationToken)
     {
         var result = await _stock.ReleaseAsync(request, cancellationToken);
         return StatusCode(result.StatusCode, new ApiMessage { Message = result.Message });

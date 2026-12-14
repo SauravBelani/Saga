@@ -13,6 +13,9 @@ builder.Services.AddControllers()
         options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter());
     });
 
+// Unexpected exceptions return a ProblemDetails body instead of an empty 500.
+builder.Services.AddProblemDetails();
+
 builder.Services.AddSwaggerGen(options =>
 {
     options.SwaggerDoc("v1", new OpenApiInfo
@@ -36,6 +39,8 @@ builder.Services.AddDbContext<OrderDbContext>(options =>
 builder.Services.AddScoped<OrderCommands>();
 
 var app = builder.Build();
+
+app.UseExceptionHandler();
 
 await DatabaseInitializer.InitializeAsync(app.Services);
 

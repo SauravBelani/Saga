@@ -147,9 +147,10 @@ public sealed class InventoryClient
             cancellationToken);
     }
 
-    public Task<RemoteCall> ReleaseAsync(int orderId, string productId, int quantity, CancellationToken cancellationToken)
+    /// <summary>Inventory finds the reservation by order, so only the order ID is sent.</summary>
+    public Task<RemoteCall> ReleaseAsync(int orderId, CancellationToken cancellationToken)
     {
-        var body = new { orderId, productId, quantity };
+        var body = new { orderId };
         return HttpCalls.SendAsync(
             _http,
             () => _http.PostAsJsonAsync("api/inventory/release", body, ApiJson.Options, cancellationToken),

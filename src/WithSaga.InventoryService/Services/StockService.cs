@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using WithSaga.InventoryService.Contracts;
 using WithSaga.InventoryService.Data;
 using WithSaga.InventoryService.Models;
@@ -32,6 +33,15 @@ public class StockService
 
         var productId = request.ProductId.Trim();
         var quantity = request.Quantity;
+
+        // A repeated reserve for the same order is answered from the reservation row instead of taking stock twice.
+        var existing = await _db.Reservations.AsNoTracking()
+            .FirstOrDefaultAsync(row => row.OrderId == request.OrderId, cancellationToken);
+        if (existing is not null)
+        {
+            return AlreadyReserved(existing);
+        }
+
         await using var transaction = await _db.Database.BeginTransactionAsync(cancellationToken);
 
         // One conditional UPDATE: the database checks the stock and changes it in the same statement,
@@ -59,7 +69,22 @@ public class StockService
             ReservedAtUtc = DateTime.UtcNow
         });
 
-        await _db.SaveChangesAsync(cancellationToken);
+        try
+        {
+            await _db.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateException exception)
+            when (exception.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
+        {
+            // Two reserves for the same order raced past the check above. The unique index on OrderId stopped this one,
+            // so undo its stock change and answer with the reservation that won.
+            await transaction.RollbackAsync(cancellationToken);
+            _db.ChangeTracker.Clear();
+            var original = await _db.Reservations.AsNoTracking()
+                .SingleAsync(row => row.OrderId == request.OrderId, cancellationToken);
+            return AlreadyReserved(original);
+        }
+
         await transaction.CommitAsync(cancellationToken);
 
         var available = await ReadAvailableAsync(productId, cancellationToken);
@@ -67,7 +92,10 @@ public class StockService
             $"Reserved {quantity} unit(s) of product {productId} for order {request.OrderId}. Available is now {available}. Committed in the Inventory database.");
     }
 
-    public async Task<StockOperationResult> ReleaseAsync(StockRequest request, CancellationToken cancellationToken)
+    private static StockOperationResult AlreadyReserved(StockReservation reservation) => StockOperationResult.Ok(
+        $"Order {reservation.OrderId} already has {reservation.Quantity} unit(s) of product {reservation.ProductId} reserved. Stock was not changed again.");
+
+    public async Task<StockOperationResult> ReleaseAsync(ReleaseRequest request, CancellationToken cancellationToken)
     {
         await using var transaction = await _db.Database.BeginTransactionAsync(cancellationToken);
 

@@ -19,17 +19,20 @@ public class SagaOrchestrator
     private readonly OrderClient _orders;
     private readonly InventoryClient _inventory;
     private readonly PaymentClient _payments;
+    private readonly ILogger<SagaOrchestrator> _logger;
 
     public SagaOrchestrator(
         OrchestratorDbContext db,
         OrderClient orders,
         InventoryClient inventory,
-        PaymentClient payments)
+        PaymentClient payments,
+        ILogger<SagaOrchestrator> logger)
     {
         _db = db;
         _orders = orders;
         _inventory = inventory;
         _payments = payments;
+        _logger = logger;
     }
 
     public async Task<SagaResult> PlaceAsync(CreateOrderRequest request, CancellationToken cancellationToken)
@@ -106,9 +109,19 @@ public class SagaOrchestrator
                 $"Payment did not answer ({charged.Detail}). The customer may have been charged, so nothing was undone.");
         }
 
+        if (charged.StatusCode >= StatusCodes.Status500InternalServerError)
+        {
+            // A 5xx says the server (or a gateway in front of it) failed, not that the charge didn't happen.
+            // Payment is the pivot step, so treat it like a timeout: only a 4xx decline is safe to compensate.
+            return StillRunning(
+                saga.OrderId,
+                $"Payment answered {charged.StatusCode} ({charged.Detail}). The customer may have been charged, so nothing was undone.");
+        }
+
         if (!charged.Succeeded)
         {
-            var released = await _inventory.ReleaseAsync(saga.OrderId, request.ProductId, request.Quantity, cancellationToken);
+            // A 4xx is a definite business rejection, such as a declined card, so undo the earlier steps.
+            var released = await _inventory.ReleaseAsync(saga.OrderId, cancellationToken);
             if (!released.Succeeded)
             {
                 return StillRunning(
@@ -128,7 +141,7 @@ public class SagaOrchestrator
                 saga,
                 SagaStatus.Compensated,
                 StatusCodes.Status409Conflict,
-                $"Payment failed. Stock was released and order {saga.OrderId} was cancelled. The payment row stays Failed. {charged.Detail}",
+                $"Payment was declined. Stock was released and order {saga.OrderId} was cancelled. The payment row stays Failed. {charged.Detail}",
                 cancellationToken);
         }
 
@@ -160,6 +173,12 @@ public class SagaOrchestrator
         saga.Status = status;
         var saved = await TrySaveAsync(cancellationToken);
 
+        _logger.LogInformation("Saga for order {OrderId} finished as {Status}: {Summary}", saga.OrderId, status, summary);
+        if (!saved)
+        {
+            _logger.LogError("Saga for order {OrderId} finished as {Status}, but the saga row could not be updated", saga.OrderId, status);
+        }
+
         return SagaResult.Stop(
             statusCode,
             new PlaceOrderResponse
@@ -185,8 +204,11 @@ public class SagaOrchestrator
         }
     }
 
-    private static SagaResult StillRunning(int orderId, string summary)
+    private SagaResult StillRunning(int orderId, string summary)
     {
+        // A Running saga needs someone to look at it, so it is always logged.
+        _logger.LogWarning("Saga for order {OrderId} stays Running: {Reason}", orderId, summary);
+
         return SagaResult.Stop(
             StatusCodes.Status500InternalServerError,
             new PlaceOrderResponse

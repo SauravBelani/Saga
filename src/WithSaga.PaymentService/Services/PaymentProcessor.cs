@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using WithSaga.PaymentService.Contracts;
 using WithSaga.PaymentService.Data;
 using WithSaga.PaymentService.Models;
@@ -21,14 +22,13 @@ public class PaymentProcessor
 
     public async Task<ChargeOutcome> ChargeAsync(ChargePaymentRequest request, CancellationToken cancellationToken)
     {
+        // A repeated charge for the same order gets the first charge's answer instead of an error.
         var existing = await _db.Payments.AsNoTracking()
-            .AnyAsync(row => row.OrderId == request.OrderId, cancellationToken);
+            .FirstOrDefaultAsync(row => row.OrderId == request.OrderId, cancellationToken);
 
-        if (existing)
+        if (existing is not null)
         {
-            return ChargeOutcome.Fail(
-                StatusCodes.Status409Conflict,
-                $"Order {request.OrderId} already has a payment row.");
+            return AlreadyProcessed(existing);
         }
 
         var simulateFailure = _configuration.GetValue<bool>("Payment:SimulateFailure");
@@ -43,19 +43,37 @@ public class PaymentProcessor
         };
 
         _db.Payments.Add(payment);
-        await _db.SaveChangesAsync(cancellationToken);
+        try
+        {
+            await _db.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateException exception)
+            when (exception.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
+        {
+            // Two requests for the same order raced past the check above, and the unique index stopped the second one.
+            // Answer with the row that won, so the caller sees the real outcome instead of a crash.
+            var original = await _db.Payments.AsNoTracking()
+                .SingleAsync(row => row.OrderId == request.OrderId, cancellationToken);
+            return AlreadyProcessed(original);
+        }
 
         if (simulateFailure)
         {
+            // A declined card is an expected business outcome, not a server error, so it is a 4xx.
+            // The orchestrator treats a 4xx as a definite failure and a 5xx as "outcome unknown".
             return ChargeOutcome.FromPayment(
-                StatusCodes.Status500InternalServerError,
-                Map(payment, $"Simulated payment failure for order {payment.OrderId}. Payment {payment.Id} is saved as Failed in the Payment database."));
+                StatusCodes.Status402PaymentRequired,
+                Map(payment, $"Simulated payment decline for order {payment.OrderId}. Payment {payment.Id} is saved as Failed in the Payment database."));
         }
 
         return ChargeOutcome.FromPayment(
             StatusCodes.Status200OK,
             Map(payment, $"Charged {payment.Amount:0.00} for order {payment.OrderId}. Payment {payment.Id} is Completed and committed in the Payment database."));
     }
+
+    private static ChargeOutcome AlreadyProcessed(Payment payment) => ChargeOutcome.FromPayment(
+        payment.Status == PaymentStatus.Completed ? StatusCodes.Status200OK : StatusCodes.Status402PaymentRequired,
+        Map(payment, $"Order {payment.OrderId} was already processed. Payment {payment.Id} is {payment.Status}."));
 
     private static PaymentResponse Map(Payment payment, string message) => new()
     {

@@ -1,7 +1,9 @@
 using System.Net;
 using System.Text;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 using WithSaga.Orchestrator.Clients;
 using WithSaga.Orchestrator.Contracts;
 using WithSaga.Orchestrator.Data;
@@ -12,11 +14,19 @@ namespace WithSaga.Orchestrator.Tests;
 
 /// <summary>
 /// Runs the orchestrator against fake Order, Inventory and Payment services.
-/// No real service or database is started.
+/// No real service is started. The saga database is SQLite in memory, a relational database,
+/// so the unique OrderId index is enforced (EF Core's InMemory provider ignores it).
 /// </summary>
-public class SagaOrchestratorTests
+public sealed class SagaOrchestratorTests : IDisposable
 {
     private static readonly CreateOrderRequest Request = new() { ProductId = "A", Quantity = 1, Amount = 49.99m };
+
+    // An in-memory SQLite database lives as long as its connection, so each test keeps one open.
+    private readonly SqliteConnection _connection = new("DataSource=:memory:");
+
+    public SagaOrchestratorTests() => _connection.Open();
+
+    public void Dispose() => _connection.Dispose();
 
     [Fact]
     public async Task Every_step_succeeds_so_the_saga_completes()
@@ -46,9 +56,9 @@ public class SagaOrchestratorTests
     }
 
     [Fact]
-    public async Task Payment_fails_so_stock_is_released_before_the_order_is_cancelled()
+    public async Task Payment_is_declined_so_stock_is_released_before_the_order_is_cancelled()
     {
-        var services = new FakeServices { Charge = Respond(HttpStatusCode.InternalServerError) };
+        var services = new FakeServices { Charge = Respond(HttpStatusCode.PaymentRequired) };
         using var db = NewDb();
 
         var result = await NewOrchestrator(db, services).PlaceAsync(Request, CancellationToken.None);
@@ -56,6 +66,34 @@ public class SagaOrchestratorTests
         Assert.Equal(StatusCodes.Status409Conflict, result.StatusCode);
         Assert.Equal("Compensated", result.Response.Status);
         Assert.Equal(["create", "reserve", "charge", "release", "cancel"], services.Calls);
+    }
+
+    [Fact]
+    public async Task Payment_answers_500_so_nothing_is_undone()
+    {
+        // A 5xx doesn't prove the charge failed: the service may have committed it and then crashed.
+        var services = new FakeServices { Charge = Respond(HttpStatusCode.InternalServerError) };
+        using var db = NewDb();
+
+        var result = await NewOrchestrator(db, services).PlaceAsync(Request, CancellationToken.None);
+
+        Assert.Equal(StatusCodes.Status500InternalServerError, result.StatusCode);
+        Assert.Equal("Running", result.Response.Status);
+        Assert.Equal(["create", "reserve", "charge"], services.Calls);
+        Assert.Equal(SagaStatus.Running, db.Sagas.Single().Status);
+    }
+
+    [Fact]
+    public async Task Gateway_timeout_from_payment_is_treated_as_unknown()
+    {
+        var services = new FakeServices { Charge = Respond(HttpStatusCode.GatewayTimeout) };
+        using var db = NewDb();
+
+        var result = await NewOrchestrator(db, services).PlaceAsync(Request, CancellationToken.None);
+
+        Assert.Equal("Running", result.Response.Status);
+        Assert.DoesNotContain("release", services.Calls);
+        Assert.DoesNotContain("cancel", services.Calls);
     }
 
     [Fact]
@@ -77,7 +115,7 @@ public class SagaOrchestratorTests
     {
         var services = new FakeServices
         {
-            Charge = Respond(HttpStatusCode.InternalServerError),
+            Charge = Respond(HttpStatusCode.PaymentRequired),
             Release = Respond(HttpStatusCode.InternalServerError)
         };
         using var db = NewDb();
@@ -110,6 +148,7 @@ public class SagaOrchestratorTests
     {
         var services = new FakeServices();
         using var db = new FailingDb(Options());
+        db.Database.EnsureCreated();
 
         var result = await NewOrchestrator(db, services).PlaceAsync(Request, CancellationToken.None);
 
@@ -122,14 +161,20 @@ public class SagaOrchestratorTests
         db,
         new OrderClient(services.Client("http://order/")),
         new InventoryClient(services.Client("http://inventory/")),
-        new PaymentClient(services.Client("http://payment/")));
+        new PaymentClient(services.Client("http://payment/")),
+        NullLogger<SagaOrchestrator>.Instance);
 
-    private static DbContextOptions<OrchestratorDbContext> Options() =>
+    private DbContextOptions<OrchestratorDbContext> Options() =>
         new DbContextOptionsBuilder<OrchestratorDbContext>()
-            .UseInMemoryDatabase(Guid.NewGuid().ToString())
+            .UseSqlite(_connection)
             .Options;
 
-    private static OrchestratorDbContext NewDb() => new(Options());
+    private OrchestratorDbContext NewDb()
+    {
+        var db = new OrchestratorDbContext(Options());
+        db.Database.EnsureCreated();
+        return db;
+    }
 
     private static Func<HttpRequestMessage, HttpResponseMessage> Respond(HttpStatusCode status, string json = """{"message":"fake"}""") =>
         _ => new HttpResponseMessage(status) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
