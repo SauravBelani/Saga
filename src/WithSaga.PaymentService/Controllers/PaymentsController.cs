@@ -18,8 +18,8 @@ public class PaymentsController : ControllerBase
 
     /// <summary>
     /// Charges the customer and commits the result in the Payment database.
-    /// With simulated failure on, the Failed row is saved and this action returns HTTP 402 (declined).
-    /// A repeat for the same order returns the original result.
+    /// With simulated failure on, the Failed row is saved and this action returns HTTP 402 (a declined card).
+    /// A repeated charge for the same order returns the first charge's result.
     /// </summary>
     [HttpPost]
     [ProducesResponseType(typeof(PaymentResponse), StatusCodes.Status200OK)]

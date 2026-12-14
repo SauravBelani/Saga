@@ -13,13 +13,16 @@ builder.Services.AddControllers()
         options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter());
     });
 
+// Unexpected exceptions return a ProblemDetails body instead of an empty 500.
+builder.Services.AddProblemDetails();
+
 builder.Services.AddSwaggerGen(options =>
 {
     options.SwaggerDoc("v1", new OpenApiInfo
     {
         Title = "Payment Service (with Saga)",
         Version = "v1",
-        Description = "Owns the Payment database only. When simulated failure is on, a Failed payment row is committed and the call returns HTTP 402 (declined). The orchestrator then releases stock and cancels the order. A repeated charge for the same order returns the original result."
+        Description = "Owns the Payment database only. When simulated failure is on, a Failed payment row is committed and the call returns HTTP 402 (a declined card). The orchestrator then releases stock and cancels the order."
     });
 
     var xmlPath = Path.Combine(AppContext.BaseDirectory, $"{Assembly.GetExecutingAssembly().GetName().Name}.xml");
@@ -34,9 +37,6 @@ builder.Services.AddDbContext<PaymentDbContext>(options =>
     options.UseNpgsql(builder.Configuration.GetConnectionString("PaymentDb")));
 
 builder.Services.AddScoped<PaymentProcessor>();
-
-// Unexpected errors return a ProblemDetails body instead of an empty 500.
-builder.Services.AddProblemDetails();
 
 var app = builder.Build();
 

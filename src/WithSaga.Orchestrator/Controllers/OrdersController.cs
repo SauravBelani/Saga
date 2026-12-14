@@ -7,18 +7,19 @@ namespace WithSaga.Orchestrator.Controllers;
 [ApiController]
 [Route("api/orders")]
 [Produces("application/json")]
-public class SagaOrchestratorController : ControllerBase
+public class OrdersController : ControllerBase
 {
     private readonly SagaOrchestrator _orchestrator;
 
-    public SagaOrchestratorController(SagaOrchestrator orchestrator)
+    public OrdersController(SagaOrchestrator orchestrator)
     {
         _orchestrator = orchestrator;
     }
 
     /// <summary>
     /// Places an order through the saga orchestrator.
-    /// Inventory failure cancels the order. Payment failure releases stock and then cancels the order.
+    /// Inventory failure cancels the order. A declined payment (4xx) releases stock and then cancels the order.
+    /// A payment timeout or 5xx leaves everything as it is and the saga stays Running.
     /// </summary>
     /// <remarks>
     /// Sample request:
@@ -40,8 +41,8 @@ public class SagaOrchestratorController : ControllerBase
     public async Task<ActionResult<PlaceOrderResponse>> Place(CreateOrderRequest request)
     {
         // The saga is not tied to the HTTP request, so a caller that disconnects cannot stop it halfway.
-        // It does not survive this process crashing, restarting or being redeployed; that needs a step log
-        // and a recovery worker.
+        // It does not survive this process stopping mid-saga, whether it crashes or is restarted for a deploy
+        // (CancellationToken.None does not make shutdown graceful); that needs a step log and a recovery worker.
         var result = await _orchestrator.PlaceAsync(request, CancellationToken.None);
         return StatusCode(result.StatusCode, result.Response);
     }

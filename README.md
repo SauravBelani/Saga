@@ -42,7 +42,7 @@ Demo catalog seeds product **`A`** (“Product A”) with **10** units available
 
 ## Run — Phase 1 (Without Saga)
 
-In Visual Studio 2022 17.11 or later, open `WithoutSaga.sln` and pick the shared **All services** launch profile. Or start Inventory and Payment first, then Order:
+Start Inventory and Payment first, then Order:
 
 ```bash
 dotnet run --project src/WithoutSaga.InventoryService
@@ -69,7 +69,9 @@ Flow (each step is a separate DB commit):
 
 ## Run — Phase 2 (With Saga)
 
-In Visual Studio 2022 17.11 or later, open `WithSaga.sln` and pick the shared **All services** launch profile. Or start Order, Inventory, and Payment, then the Orchestrator:
+**Visual Studio (17.11+):** open `WithSaga.sln` and pick the shared launch profile **Saga demo (all services)** (saved in `WithSaga.slnLaunch`). It starts all four projects.
+
+**Command line:** start Order, Inventory, and Payment, then the Orchestrator:
 
 ```bash
 dotnet run --project src/WithSaga.OrderService
@@ -97,28 +99,28 @@ Compensation (new calls, not DB rollbacks):
 
 | Failure | Compensation |
 |---------|----------------|
-| Inventory rejects the reservation (409) | Cancel order. Payment is not called. |
-| Payment is declined (402) | Release stock, then cancel order. Failed payment row remains. |
-| A service times out or returns 5xx | Nothing is undone. The outcome is unknown, so the saga stays `Running`. |
+| Inventory reserve fails | Cancel order. Payment is not called. |
+| Payment declined (4xx, e.g. `402`) | Release stock, then cancel order. Failed payment row remains. |
+| Payment times out or answers 5xx | Nothing is undone — the customer may have been charged. Saga stays `Running`. |
 
 **Failure toggles** (restart the affected service after changing):
 
 - `Inventory:SimulateFailure` → `true` in `WithSaga.InventoryService/appsettings.json`
-- `Payment:SimulateFailure` → `true` in `WithSaga.PaymentService/appsettings.json`
+- `Payment:SimulateFailure` → `true` in `WithSaga.PaymentService/appsettings.json` (Payment answers `402 Payment Required`, a declined card)
 
-Reserve, Charge, Release, Confirm and Cancel are safe to repeat: a second call for the same order returns the original result instead of failing.
+Repeated calls are safe: a second reserve or charge for the same order returns the first result instead of taking stock or charging again, even when two requests race (the unique `OrderId` index decides the winner). Release needs only `{ "orderId": n }` — Inventory reads the product and quantity from the stored reservation.
 
-Saga state is stored in `WithSaga_Orchestrator` (`Running` / `Completed` / `Compensated`). A saga stays `Running` when it cannot finish cleanly: a compensation failed, Confirm failed after payment, or a service timed out or answered with a 5xx, so the outcome is unknown.
+Saga state is stored in `WithSaga_Orchestrator` (`Running` / `Completed` / `Compensated`). A saga stays `Running` when it cannot finish cleanly: a compensation failed, Confirm failed after payment, or the outcome is unknown (a timeout, a dropped connection, or a 5xx from Payment). Every `Running` outcome is logged as a warning by the orchestrator.
 
 ## Tests
 
-`tests/WithSaga.Orchestrator.Tests` runs the orchestrator against fake Order, Inventory and Payment services (a stub `HttpMessageHandler`) and an in-memory saga database. Nothing else needs to be running:
+`tests/WithSaga.Orchestrator.Tests` runs the orchestrator against fake Order, Inventory and Payment services (a stub `HttpMessageHandler`) and a SQLite in-memory saga database (relational, so the unique `OrderId` index is enforced). Nothing else needs to be running:
 
 ```bash
 dotnet test WithSaga.sln
 ```
 
-The nine tests cover the happy path, an inventory rejection, a payment decline (release runs before cancel), a payment timeout and 5xx answers from Payment and Inventory (nothing is undone), a failed release, the Order Service being down, and the saga row failing to save.
+The tests cover the happy path, an inventory failure, a declined payment, a payment timeout, a 500 and a 504 from Payment (nothing is undone in those three), a failed release, the Order Service being down, and the saga row failing to save.
 
 ## Project layout
 

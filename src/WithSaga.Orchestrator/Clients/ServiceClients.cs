@@ -14,9 +14,8 @@ public sealed class RemoteCall
     public int? OrderId { get; init; }
 
     /// <summary>
-    /// True when the step might have been applied but no clear answer came back:
-    /// a timeout, a dropped connection, or a 5xx server error.
-    /// The caller must not treat this as a plain failure.
+    /// True when the request may have reached the service but no answer came back (timeout, dropped connection).
+    /// The step might have been applied, so the caller must not treat this as a plain failure.
     /// </summary>
     public bool OutcomeUnknown { get; init; }
 
@@ -148,9 +147,10 @@ public sealed class InventoryClient
             cancellationToken);
     }
 
-    public Task<RemoteCall> ReleaseAsync(int orderId, string productId, int quantity, CancellationToken cancellationToken)
+    /// <summary>Inventory finds the reservation by order, so only the order ID is sent.</summary>
+    public Task<RemoteCall> ReleaseAsync(int orderId, CancellationToken cancellationToken)
     {
-        var body = new { orderId, productId, quantity };
+        var body = new { orderId };
         return HttpCalls.SendAsync(
             _http,
             () => _http.PostAsJsonAsync("api/inventory/release", body, ApiJson.Options, cancellationToken),
@@ -198,9 +198,7 @@ internal static class HttpCalls
                 Succeeded = response.IsSuccessStatusCode,
                 StatusCode = (int)response.StatusCode,
                 Detail = detail,
-                OrderId = ApiJson.ExtractOrderId(raw),
-                // A 4xx is a clear "no". A 5xx only says something broke; the work may still have been done.
-                OutcomeUnknown = (int)response.StatusCode >= StatusCodes.Status500InternalServerError
+                OrderId = ApiJson.ExtractOrderId(raw)
             };
         }
         catch (HttpRequestException exception)

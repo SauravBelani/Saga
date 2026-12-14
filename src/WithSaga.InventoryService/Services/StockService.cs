@@ -26,20 +26,22 @@ public class StockService
 
         if (simulateFailure)
         {
-            // A business rejection, so a 4xx. A 5xx would tell the orchestrator "the outcome is unknown".
             return StockOperationResult.Fail(
-                StatusCodes.Status409Conflict,
+                StatusCodes.Status500InternalServerError,
                 $"Simulated inventory failure for order {request.OrderId}. Stock was not changed.");
-        }
-
-        // A repeat for the same order gets the same answer and does not take stock twice.
-        if (await _db.Reservations.AnyAsync(row => row.OrderId == request.OrderId, cancellationToken))
-        {
-            return AlreadyReserved(request.OrderId);
         }
 
         var productId = request.ProductId.Trim();
         var quantity = request.Quantity;
+
+        // A repeated reserve for the same order is answered from the reservation row instead of taking stock twice.
+        var existing = await _db.Reservations.AsNoTracking()
+            .FirstOrDefaultAsync(row => row.OrderId == request.OrderId, cancellationToken);
+        if (existing is not null)
+        {
+            return AlreadyReserved(existing);
+        }
+
         await using var transaction = await _db.Database.BeginTransactionAsync(cancellationToken);
 
         // One conditional UPDATE: the database checks the stock and changes it in the same statement,
@@ -74,9 +76,13 @@ public class StockService
         catch (DbUpdateException exception)
             when (exception.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
         {
-            // A parallel request for this order reserved first (unique index on OrderId).
-            // Leaving without a commit rolls back the stock update above.
-            return AlreadyReserved(request.OrderId);
+            // Two reserves for the same order raced past the check above. The unique index on OrderId stopped this one,
+            // so undo its stock change and answer with the reservation that won.
+            await transaction.RollbackAsync(cancellationToken);
+            _db.ChangeTracker.Clear();
+            var original = await _db.Reservations.AsNoTracking()
+                .SingleAsync(row => row.OrderId == request.OrderId, cancellationToken);
+            return AlreadyReserved(original);
         }
 
         await transaction.CommitAsync(cancellationToken);
@@ -86,16 +92,17 @@ public class StockService
             $"Reserved {quantity} unit(s) of product {productId} for order {request.OrderId}. Available is now {available}. Committed in the Inventory database.");
     }
 
-    public async Task<StockOperationResult> ReleaseAsync(StockRequest request, CancellationToken cancellationToken)
+    private static StockOperationResult AlreadyReserved(StockReservation reservation) => StockOperationResult.Ok(
+        $"Order {reservation.OrderId} already has {reservation.Quantity} unit(s) of product {reservation.ProductId} reserved. Stock was not changed again.");
+
+    public async Task<StockOperationResult> ReleaseAsync(ReleaseRequest request, CancellationToken cancellationToken)
     {
         await using var transaction = await _db.Database.BeginTransactionAsync(cancellationToken);
 
         var reservation = await _db.Reservations.FirstOrDefaultAsync(row => row.OrderId == request.OrderId, cancellationToken);
         if (reservation is null)
         {
-            // Already released (or never reserved). The goal, "no stock held for this order", is met,
-            // so a retried compensation succeeds instead of failing with 404.
-            return StockOperationResult.Ok($"No reservation is held for order {request.OrderId}. Nothing to release.");
+            return StockOperationResult.Fail(StatusCodes.Status404NotFound, $"No reservation exists for order {request.OrderId}.");
         }
 
         var quantity = reservation.Quantity;
@@ -120,9 +127,6 @@ public class StockService
         return StockOperationResult.Ok(
             $"Released {quantity} unit(s) of product {reservation.ProductId} for order {request.OrderId}. Available is now {available}. Committed in the Inventory database.");
     }
-
-    private static StockOperationResult AlreadyReserved(int orderId) =>
-        StockOperationResult.Ok($"Order {orderId} already has a reservation. Stock was not changed.");
 
     private Task<int> ReadAvailableAsync(string productId, CancellationToken cancellationToken)
     {

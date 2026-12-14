@@ -13,6 +13,9 @@ builder.Services.AddControllers()
         options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter());
     });
 
+// Unexpected exceptions return a ProblemDetails body instead of an empty 500.
+builder.Services.AddProblemDetails();
+
 builder.Services.AddSwaggerGen(options =>
 {
     options.SwaggerDoc("v1", new OpenApiInfo
@@ -34,9 +37,6 @@ builder.Services.AddDbContext<OrderDbContext>(options =>
     options.UseNpgsql(builder.Configuration.GetConnectionString("OrderDb")));
 
 builder.Services.AddScoped<OrderCommands>();
-
-// Unexpected errors return a ProblemDetails body instead of an empty 500.
-builder.Services.AddProblemDetails();
 
 var app = builder.Build();
 
